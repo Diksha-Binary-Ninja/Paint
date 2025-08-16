@@ -1,0 +1,317 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>Webcam Hair Painter</title>
+    <style>
+        :root{--bg:#0f1724;--card:#0b1220;--accent:#06b6d4;--muted:#94a3b8}
+        body{font-family:Inter,system-ui,Segoe UI,Roboto,Arial;color:#e6eef6;background:linear-gradient(180deg,#071029 0%, #0b1220 100%);margin:0;display:flex;align-items:flex-start;justify-content:center;min-height:100vh;padding:24px}
+        .app{width:980px;max-width:100%;display:grid;grid-template-columns:640px 1fr;gap:18px}
+        .card{background:rgba(255,255,255,0.03);border-radius:12px;padding:12px;box-shadow:0 6px 18px rgba(2,6,23,0.6)}
+        .preview{position:relative;border-radius:8px;overflow:hidden;background:#000;height:480px}
+        video, canvas{display:block;width:100%;height:100%;object-fit:cover}
+        #videoElement{position:absolute;left:0;top:0}
+        #maskCanvas{position:absolute;left:0;top:0;cursor:crosshair}
+        #outCanvas{position:relative;}
+        .controls{display:flex;flex-direction:column;gap:8px}
+        .row{display:flex;gap:8px;align-items:center}
+        label{font-size:13px;color:var(--muted)}
+        input[type=color]{width:44px;height:36px;border:0;background:transparent}
+        button{background:var(--accent);color:#012;border:none;padding:8px 10px;border-radius:8px;cursor:pointer}
+        .small{padding:6px 8px;font-size:13px}
+        .muted{color:var(--muted);font-size:13px}
+        .slim{height:32px}
+        .rightPanel{display:flex;flex-direction:column;gap:10px}
+        .previewFooter{display:flex;justify-content:space-between;align-items:center;padding-top:8px}
+        .note{font-size:12px;color:var(--muted)}
+        .btn-ghost{background:transparent;border:1px solid rgba(255,255,255,0.06);color:#cfeaff}
+        select, input[type=range]{width:100%}
+    </style>
+</head>
+<body>
+    <div class="app">
+        <div class="card">
+            <div class="preview" id="preview">
+                <video id="videoElement" autoplay playsinline muted></video>
+                <canvas id="videoCanvas" style="display:none"></canvas> <canvas id="maskCanvas" width="640" height="480"></canvas></div>
+            <div class="previewFooter">
+                <div class="row">
+                    <button id="sampleBtn" class="small">Sample from video</button>
+                    <label class="muted">or</label>
+                    <input type="color" id="colorPicker" value="#ff2d55">
+                    <label class="muted">Brush</label>
+                    <input id="brushSize" type="range" min="2" max="120" value="32">
+                    <label class="muted">Opacity</label>
+                    <input id="opacity" type="range" min="0" max="1" step="0.05" value="0.7">
+                </div>
+                <div class="row">
+                    <button id="paintBtn" class="small">Paint</button>
+                    <button id="eraseBtn" class="small btn-ghost">Erase</button>
+                    <button id="newLayerBtn" class="small">New Color Layer</button>
+                    <button id="downloadBtn" class="small">Download Snapshot</button>
+                </div>
+            </div>
+        </div>
+
+        <div class="card rightPanel">
+            <div>
+                <h3 style="margin:6px 0 10px;color:#dff6ff">Output Preview</h3>
+                <canvas id="outCanvas" width="320" height="240" style="border-radius:8px;background:#000;height:360px"></canvas>
+            </div>
+
+            <div class="controls">
+                <div class="row"><label>Brush Type</label>
+                    <select id="brushType">
+                        <option value="normal">Normal Brush</option>
+                        <option value="glitter">Glitter Brush</option>
+                    </select>
+                </div>
+                <div class="row"><label>Blend Mode</label><select id="blendMode"><option value="overlay">overlay</option><option value="multiply">multiply</option><option value="screen">screen</option><option value="soft-light">soft-light</option><option value="normal">normal</option></select></div>
+                <div class="row"><label class="muted">Preview Scale</label><input id="previewScale" type="range" min="0.25" max="1" step="0.05" value="0.5"></div>
+                <div><p class="note">Instructions: Click "Sample from video" then click on the video where hair is to pick a color, or choose a color using the color picker. Use the brush to paint the hair region on the mask (hold mouse/touch). To paint a new area with a different color, click **New Color Layer**. Adjust opacity and blend mode for realistic results. When happy, click Download Snapshot.</p></div>
+            </div>
+        </div>
+    </div>
+
+<script>
+// Grab elements
+const video = document.getElementById('videoElement');
+const videoCanvas = document.getElementById('videoCanvas');
+const maskCanvas = document.getElementById('maskCanvas');
+const outCanvas = document.getElementById('outCanvas');
+const sampleBtn = document.getElementById('sampleBtn');
+const colorPicker = document.getElementById('colorPicker');
+const brushSizeInput = document.getElementById('brushSize');
+const opacityInput = document.getElementById('opacity');
+const paintBtn = document.getElementById('paintBtn');
+const eraseBtn = document.getElementById('eraseBtn');
+const newLayerBtn = document.getElementById('newLayerBtn');
+const downloadBtn = document.getElementById('downloadBtn');
+const brushType = document.getElementById('brushType');
+const blendMode = document.getElementById('blendMode');
+const previewScale = document.getElementById('previewScale');
+
+const vctx = videoCanvas.getContext('2d');
+const mctx = maskCanvas.getContext('2d', {willReadFrequently:true});
+const octx = outCanvas.getContext('2d');
+
+// sizes
+const WIDTH = 640, HEIGHT = 480;
+maskCanvas.width = WIDTH; maskCanvas.height = HEIGHT;
+videoCanvas.width = WIDTH; videoCanvas.height = HEIGHT;
+outCanvas.width = WIDTH; outCanvas.height = HEIGHT;
+
+// drawing state
+let drawing = false; let erasing = false; let brushSize = parseInt(brushSizeInput.value,10);
+let sampling = false;
+
+// Layer management
+let layers = [];
+let currentLayer = createLayer();
+
+function createLayer() {
+    const layerCanvas = document.createElement('canvas');
+    layerCanvas.width = WIDTH;
+    layerCanvas.height = HEIGHT;
+    const layerCtx = layerCanvas.getContext('2d');
+    layerCtx.fillStyle = 'rgba(0,0,0,0)'; // Transparent
+    return {
+        canvas: layerCanvas,
+        ctx: layerCtx,
+        color: colorPicker.value,
+        opacity: parseFloat(opacityInput.value),
+        blendMode: blendMode.value,
+        brushType: brushType.value
+    };
+}
+
+function saveAndResetLayer() {
+    layers.push(currentLayer);
+    currentLayer = createLayer();
+    colorPicker.value = '#ff2d55';
+    opacityInput.value = 0.7;
+    blendMode.value = 'overlay';
+    brushType.value = 'normal';
+    mctx.clearRect(0,0,maskCanvas.width,maskCanvas.height);
+}
+newLayerBtn.addEventListener('click', saveAndResetLayer);
+
+// setup camera
+async function startCamera(){
+    try{
+        const stream = await navigator.mediaDevices.getUserMedia({video:{width:WIDTH,height:HEIGHT}, audio:false});
+        video.srcObject = stream;
+        await video.play();
+        requestAnimationFrame(renderLoop);
+    }catch(e){alert('Camera error: '+e.message)}
+}
+startCamera();
+
+// drawing functions
+function setBrushSize(v){brushSize = parseInt(v,10)}
+brushSizeInput.addEventListener('input', e=>setBrushSize(e.target.value));
+
+paintBtn.addEventListener('click', ()=>{erasing=false; paintBtn.style.opacity=1; eraseBtn.style.opacity=0.6});
+eraseBtn.addEventListener('click', ()=>{erasing=true; eraseBtn.style.opacity=1; paintBtn.style.opacity=0.6});
+
+maskCanvas.addEventListener('pointerdown', (e)=>{drawing=true; drawStroke(e); maskCanvas.setPointerCapture(e.pointerId)});
+maskCanvas.addEventListener('pointerup', (e)=>{drawing=false; maskCanvas.releasePointerCapture(e.pointerId)});
+maskCanvas.addEventListener('pointercancel', ()=>{drawing=false});
+maskCanvas.addEventListener('pointermove', (e)=>{ if(drawing) drawStroke(e) });
+
+function getCanvasPos(canvas, e){
+    const rect = canvas.getBoundingClientRect();
+    return {x: Math.round((e.clientX - rect.left) * (canvas.width / rect.width)), y: Math.round((e.clientY - rect.top) * (canvas.height / rect.height))}
+}
+
+function drawStroke(e){
+    const p = getCanvasPos(maskCanvas, e);
+    const ctx = mctx; // always draw on the main maskCanvas
+    ctx.save();
+    ctx.globalCompositeOperation = erasing ? 'destination-out' : 'source-over';
+    
+    // Check brush type for drawing style
+    if (brushType.value === 'glitter') {
+        drawGlitterEffect(ctx, p.x, p.y, brushSize, colorPicker.value);
+    } else {
+        ctx.fillStyle = 'rgba(255,255,255,1)';
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, brushSize/2, 0, Math.PI*2);
+        ctx.fill();
+    }
+    
+    ctx.restore();
+}
+
+function drawGlitterEffect(ctx, x, y, size, color) {
+    const numParticles = Math.floor(size * 0.75); // More particles for larger brush
+    const radius = size * 0.75;
+    ctx.globalCompositeOperation = 'lighter';
+    for (let i = 0; i < numParticles; i++) {
+        const angle = Math.random() * Math.PI * 2;
+        const dist = Math.random() * radius;
+        const px = x + dist * Math.cos(angle);
+        const py = y + dist * Math.sin(angle);
+        const particleSize = Math.random() * (size / 10) + 1;
+        ctx.beginPath();
+        ctx.arc(px, py, particleSize, 0, Math.PI * 2);
+        ctx.fillStyle = color;
+        ctx.globalAlpha = Math.random() * 0.7 + 0.3; // Random opacity
+        ctx.fill();
+    }
+}
+
+// sampling color
+sampleBtn.addEventListener('click', ()=>{sampling=true; sampleBtn.textContent='Click video to sample'; sampleBtn.style.opacity=0.7});
+
+// when user clicks the preview video area, sample color
+const preview = document.getElementById('preview');
+preview.addEventListener('click', (ev)=>{
+    if(!sampling) return;
+    // compute coords relative to video
+    const rect = preview.getBoundingClientRect();
+    const cx = Math.round((ev.clientX - rect.left) * (videoCanvas.width / rect.width));
+    const cy = Math.round((ev.clientY - rect.top) * (videoCanvas.height / rect.height));
+    // draw current video frame to videoCanvas then read pixel
+    vctx.drawImage(video, 0, 0, videoCanvas.width, videoCanvas.height);
+    const p = vctx.getImageData(cx, cy, 1, 1).data;
+    const hex = rgbToHex(p[0], p[1], p[2]);
+    colorPicker.value = hex;
+    sampling=false; sampleBtn.textContent='Sample from video'; sampleBtn.style.opacity=1;
+});
+
+function rgbToHex(r,g,b){return '#'+[r,g,b].map(x=>x.toString(16).padStart(2,'0')).join('')}
+
+// rendering loop: draw video -> composite all layers -> render to output canvas
+function renderLoop(){
+    // draw current video frame to videoCanvas
+    vctx.drawImage(video, 0, 0, videoCanvas.width, videoCanvas.height);
+
+    // create output: start from video
+    octx.clearRect(0,0,outCanvas.width,outCanvas.height);
+    octx.drawImage(videoCanvas, 0, 0);
+
+    // Composite existing layers
+    layers.forEach(layer => {
+        octx.save();
+        octx.globalAlpha = layer.opacity;
+        octx.globalCompositeOperation = layer.blendMode;
+        
+        // draw the color-masked layer
+        const temp = document.createElement('canvas'); temp.width = WIDTH; temp.height = HEIGHT; const tctx = temp.getContext('2d');
+        tctx.fillStyle = layer.color; tctx.fillRect(0,0,WIDTH,HEIGHT);
+        tctx.globalCompositeOperation = 'destination-in'; tctx.drawImage(layer.canvas, 0, 0);
+        
+        octx.drawImage(temp, 0, 0);
+        octx.restore();
+    });
+
+    // Composite current layer
+    currentLayer.color = colorPicker.value;
+    currentLayer.opacity = parseFloat(opacityInput.value);
+    currentLayer.blendMode = blendMode.value;
+    
+    // Draw current mask to currentLayer canvas
+    currentLayer.ctx.clearRect(0,0,WIDTH,HEIGHT);
+    currentLayer.ctx.drawImage(maskCanvas, 0, 0);
+    
+    // then draw the current layer as a colored mask on top of the output
+    octx.save();
+    octx.globalAlpha = currentLayer.opacity;
+    octx.globalCompositeOperation = currentLayer.blendMode;
+    const temp = document.createElement('canvas'); temp.width = WIDTH; temp.height = HEIGHT; const tctx = temp.getContext('2d');
+    tctx.fillStyle = currentLayer.color; tctx.fillRect(0,0,WIDTH,HEIGHT);
+    tctx.globalCompositeOperation = 'destination-in'; tctx.drawImage(currentLayer.canvas, 0, 0);
+    octx.drawImage(temp, 0, 0);
+    octx.restore();
+
+    requestAnimationFrame(renderLoop);
+}
+
+// controls
+opacityInput.addEventListener('input', ()=>{});
+blendMode.addEventListener('change', ()=>{});
+brushType.addEventListener('change', (e) => {
+    currentLayer.brushType = e.target.value;
+    if(currentLayer.brushType === 'glitter') {
+        blendMode.value = 'lighter';
+    } else {
+        blendMode.value = 'overlay';
+    }
+});
+previewScale.addEventListener('input', (e)=>{
+    const s = parseFloat(e.target.value);
+    outCanvas.style.transform = `scale(${s})`;
+    outCanvas.style.transformOrigin = 'top left';
+});
+
+// download snapshot
+downloadBtn.addEventListener('click', ()=>{
+    // merge current outCanvas to image
+    const link = document.createElement('a');
+    link.download = 'hair-paint-snapshot.png';
+    link.href = outCanvas.toDataURL('image/png');
+    link.click();
+});
+
+// toggle paint/erase visual
+paintBtn.style.opacity=1; eraseBtn.style.opacity=0.6;
+
+// allow touch events for maskCanvas
+maskCanvas.addEventListener('touchstart', (e)=>{e.preventDefault();}, {passive:false});
+
+// helper: when window resizes, keep canvas visible size consistent (we use fixed internal resolution)
+window.addEventListener('resize', ()=>{
+    // nothing critical here; canvases use fixed internal resolution for accuracy
+});
+
+// keyboard shortcuts
+window.addEventListener('keydown', (e)=>{
+    if(e.key === 'e') { erasing=true; eraseBtn.style.opacity=1; paintBtn.style.opacity=0.6 }
+    if(e.key === 'p') { erasing=false; paintBtn.style.opacity=1; eraseBtn.style.opacity=0.6 }
+});
+
+</script>
+</body>
+</html>
